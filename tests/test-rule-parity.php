@@ -91,7 +91,7 @@ class Test_Rule_Parity extends WP_UnitTestCase {
 		}
 
 		$switched_on = fn( int $id ) => array_values(
-			array_filter( $user_ids, fn( $user_id ) => User_Preferences::get_post_toggle_state( $user_id, $blog_id, $id ) )
+			array_filter( $user_ids, fn( $user_id ) => User_Preferences::get_post_toggle_state( $user_id, $blog_id, get_post( $id ) ) )
 		);
 		$recipients  = fn( array $ids ) => array_values( array_intersect( $user_ids, $ids ) );
 		$resolver    = new Notification_Resolver( $wpdb );

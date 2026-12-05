@@ -132,6 +132,10 @@ Every link to a post or comment in a notification goes through `Notification_Pro
 ## Notes
 
 - **One rule decides who is notified.** `Mute_Rule::notifies()` holds the precedence: post, then the post's terms (any unmute wins), then blog, then network, else `SCOPED_NOTIFY_DEFAULT_NOTIFICATION_STATE`. The recipient query (`Notification_Resolver`), the post switch (`User_Preferences::get_post_toggle_state()`) and the conflict lookup (`get_opposing_more_specific()`) only fetch each level's `mute` and pass it in, so no `COALESCE` or `MIN` in SQL; both read a post's terms through `User_Preferences::get_post_term_ids()`. `tests/test-rule-parity.php` checks that the mails follow the switch.
+- **The conflict lookup lists blogs and posts.** After a network or blog setting is saved, `get_opposing_more_specific()` lists the blog settings below it that decide otherwise about posts or comments, and the post switches that decide otherwise about comments (what a post's setting says about posts decides nothing). It reads each level in one query and maps the two trigger rows through `Notification_Preference::from_mutes()`; the remaining cost is one options read per listed blog for its name. Term settings have no UI and are not listed.
+- **Sending checks the object again.** `Notification_Queue::is_notifiable()` (a post in a status `scoped_notify_send_for_post_status` allows, an approved comment on such a post) decides at queueing and again in the processor, so what was unpublished, unapproved or trashed meanwhile is marked `orphaned` instead of sent. A caller that empties that filter to keep a write from queueing (an event import, for example) must not process the queue before restoring it, or pending posts would be orphaned.
+- **Comments notify once approved.** `handle_new_comment()` queues a comment approved on insert, `handle_comment_approved()` (on `transition_comment_status`) one approved later by a moderator, unless the queue already holds rows for it: holding and approving again, or restoring from the trash, does not mail twice.
+- **Mentions:** `@login` or `@nicename`; dots may occur inside a name, not at its end, and an `@` right after a name character (an email address) is not a mention. Mentioned users are notified whatever their settings, the author never.
 - **The post switch reads settings once per request.** `User_Preferences::get_post_toggle_state()` runs for every post card, so it loads the user's `mail` settings in a blog in one query (`get_user_settings()`) and resolves each post in PHP. `set()` and `remove()` reset that memo; other writes to the settings tables (the delete hooks, direct inserts) do not, and a later read in the same request sees the old state.
 - **Tests and the triggers table:** several tests `DELETE FROM` the triggers table, and a later `TRUNCATE` (an implicit commit) makes that stick for the rest of the run. A test that needs the default triggers inserts them in `setUp()` (`tests/test-user-preferences.php`).
 
@@ -154,9 +158,10 @@ Every link to a post or comment in a notification goes through `Notification_Pro
 	- overwrite mute settings? -> yes
 	- if you are mentioned in a post -> are you auto-notified for comments? -> no
 	- mention-delivery is immediate by default
+	- mentioning yourself does not notify you
 
 ### The Plugin
-- ✅ Removes appropriate entries, if a user, blog, post or term is deleted. Trashing a post only drops its queued notifications: its settings stay, so restoring it keeps them.
+- ✅ Removes appropriate entries, if a user, blog, post or term is deleted. Trashing a post only drops its queued notifications: its settings stay, so restoring it keeps them. Leaving a blog drops the member's queued notifications there and keeps their settings.
 - Shows the current state with a toggle at the different levels
   - Blog: Toggle email-notifications for upcoming posts / comment in this blog
   - Post: Toggle email-notifications upcoming comments on this post. (check the queries and decide if we load this only if a user asks for it in a submenu)
@@ -204,8 +209,6 @@ switch, so it stays translated here.
 - [x] Get notifications for an update of a post? - No. We could handle this with triggers...
 - [ ] Clarify when notifications are sent: "publish", "update", ...
 - [ ] option: notify me in posts, where i'm involved
-- [ ] what if a user leaves a space (and there is still a posts scheduled)?
-- [ ] what if a post is deleted (while it is still scheduled)?
 
 
 ## Future

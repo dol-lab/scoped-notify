@@ -13,6 +13,35 @@ enum Notification_Preference: string {
 	case No_Notifications   = 'no-notifications';
 
 	/**
+	 * The preference a level's two mail settings stand for.
+	 *
+	 * @param int|null $post    Mute of the post trigger (1 mute, 0 unmute, null none).
+	 * @param int|null $comment Mute of the comment trigger.
+	 * @return self|null Null if a setting is missing or the pair is one no preference writes.
+	 */
+	public static function from_mutes( ?int $post, ?int $comment ): ?self {
+		return match ( array( $post, $comment ) ) {
+			array( 0, 0 ) => self::Posts_And_Comments,
+			array( 0, 1 ) => self::Posts_Only,
+			array( 1, 1 ) => self::No_Notifications,
+			default       => null,
+		};
+	}
+
+	/**
+	 * The mutes this preference writes, the inverse of from_mutes().
+	 *
+	 * @return array{int, int} Mute of the post trigger and of the comment trigger.
+	 */
+	public function mutes(): array {
+		return match ( $this ) { // phpcs:ignore PHPCompatibility.Variables.ForbiddenThisUseContexts.OutsideObjectContext -- An enum method has $this.
+			self::Posts_And_Comments => array( 0, 0 ),
+			self::Posts_Only         => array( 0, 1 ),
+			self::No_Notifications   => array( 1, 1 ),
+		};
+	}
+
+	/**
 	 * Get human-readable label for the preference.
 	 *
 	 * @return string

@@ -120,12 +120,14 @@ function in_plugins_loaded() {
 	// note: the handle_new_post function must be called after "save_post", because in save_post the meta-values are not yet set.
 	add_action( 'wp_after_insert_post', array( $queue_manager, 'handle_new_post' ), 10, 4 );
 	add_action( 'wp_insert_comment', array( $queue_manager, 'handle_new_comment' ), 10, 2 );
+	add_action( 'transition_comment_status', array( $queue_manager, 'handle_comment_approved' ), 10, 3 );
 
 	add_action( 'delete_post', array( $hooks_manager, 'hook_delete_post' ), 10, 1 );
 	add_action( 'wp_trash_post', array( $hooks_manager, 'hook_trash_post' ), 10, 1 );
 
 	// use wpmu_delete_user for multisites
 	add_action( 'wpmu_delete_user', array( $hooks_manager, 'hook_delete_user' ), 10, 1 );
+	add_action( 'remove_user_from_blog', array( $hooks_manager, 'hook_remove_user_from_blog' ), 10, 2 );
 
 	// use wp_uninitialize_site similar to Activity_Hooks.php
 	add_action( 'wp_uninitialize_site', array( $hooks_manager, 'hook_delete_blog' ), 10, 1 );

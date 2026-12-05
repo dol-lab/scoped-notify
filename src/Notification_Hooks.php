@@ -68,6 +68,25 @@ class Notification_Hooks {
 	}
 
 	/**
+	 * Drops the queued notifications of a member who leaves a blog. Their settings there stay,
+	 * so rejoining restores them, and the recipient query skips non-members anyway.
+	 *
+	 * Hooked to 'remove_user_from_blog'.
+	 *
+	 * @param int $user_id The ID of the user being removed.
+	 * @param int $blog_id The ID of the blog.
+	 */
+	public function hook_remove_user_from_blog( $user_id, $blog_id ) {
+		$this->delete_rows(
+			array( SCOPED_NOTIFY_TABLE_QUEUE ),
+			array(
+				'user_id' => (int) $user_id,
+				'blog_id' => (int) $blog_id,
+			)
+		);
+	}
+
+	/**
 	 * Deletes everything stored for a user.
 	 *
 	 * Hooked to 'wpmu_delete_user'.

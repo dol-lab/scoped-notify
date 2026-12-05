@@ -235,15 +235,20 @@ class Notification_Resolver {
 			'It runs before mentioned users are merged in, so it cannot keep a user out of the queue.'
 		);
 
-		// Mentioned users are notified whatever their settings.
-		$content = $is_comment ? $item->comment_content : $item->post_content;
-		return array_unique( array_merge( $recipient_ids, $this->get_mentioned_user_ids( $content ) ) );
+		// Mentioned users are notified whatever their settings; authors who name themselves are not.
+		$content   = $is_comment ? $item->comment_content : $item->post_content;
+		$mentioned = array_diff( $this->get_mentioned_user_ids( $content ), array( $author_id ) );
+		return array_unique( array_merge( $recipient_ids, $mentioned ) );
 	}
 
 	/**
 	 * Finds more specific notification settings that override a more general one being set.
 	 *
-	 * @param Scope    $scope The scope that was just set (e.g., Network, Blog).
+	 * Lists blog settings (below the network) that differ from the scope just set about posts or
+	 * comments, and post switches that differ about comments, the only thing a post's setting
+	 * decides. Term settings have no UI and are not listed.
+	 *
+	 * @param Scope    $scope   The scope that was just set (Network or Blog).
 	 * @param int      $user_id The ID of the user whose preferences are being checked.
 	 * @param int|null $blog_id The ID of the blog, required if the scope is Blog.
 	 * @return array A list of opposing, more specific settings, including their type, name, link, and current value.
@@ -253,184 +258,123 @@ class Notification_Resolver {
 			return array();
 		}
 
-		$opposing_settings = array();
+		// Whether posts and comments notify at the scope just set, inheriting where it has no
+		// setting; settings below it that say otherwise are the conflicts.
+		$mutes    = static fn( ?Notification_Preference $pref ): array => null === $pref ? array( null, null ) : $pref->mutes();
+		$blog     = $mutes( Scope::Blog === $scope ? User_Preferences::get_blog_preference( $user_id, $blog_id ) : null );
+		$network  = $mutes( User_Preferences::get_network_preference( $user_id ) );
+		$notifies = array_map( static fn( ?int $b, ?int $n ): bool => Mute_Rule::notifies( blog: $b, network: $n ), $blog, $network );
+		$says     = static fn( Notification_Preference $pref ): array => array_map( static fn( int $mute ): bool => Mute_Rule::notifies( blog: $mute ), $pref->mutes() );
 
-		// Whether posts notify at the scope just set (inheriting if it has no setting); settings
-		// below it that say the opposite are the conflicts. The 'post-post' trigger stands for
-		// a preference: No_Notifications mutes it, the others do not.
-		$post_mute = static fn( ?Notification_Preference $pref ): ?int => null === $pref ? null : (int) ( Notification_Preference::No_Notifications === $pref );
-		$notifies  = Mute_Rule::notifies(
-			blog: Scope::Blog === $scope ? $post_mute( User_Preferences::get_blog_preference( $user_id, $blog_id ) ) : null,
-			network: $post_mute( User_Preferences::get_network_preference( $user_id ) ),
-		);
+		$opposing = array();
 
-		$opposing_mute_value = (int) $notifies;
-
-		// Get the trigger_id for the 'post-post' trigger, which we'll use to find opposing settings.
-		$post_post_trigger_id = $this->wpdb->get_var( $this->wpdb->prepare( 'SELECT trigger_id FROM %i WHERE trigger_key = %s AND channel = %s', SCOPED_NOTIFY_TABLE_TRIGGERS, Trigger_Key::Post_Post->value, 'mail' ) );
-
-		if ( ! $post_post_trigger_id ) {
-			self::logger()->error( 'Could not find trigger_id for post-post.' );
-			return array();
-		}
-
-		// #####################################################################
-		// Step 1: Gather all raw setting entries from the database that are opposing.
-		// #####################################################################
-
-		$blog_settings = array();
 		if ( Scope::Network === $scope ) {
-			$blog_settings = $this->wpdb->get_results(
-				$this->wpdb->prepare(
-					'SELECT DISTINCT blog_id FROM %i WHERE user_id = %d AND trigger_id = %d AND mute = %d',
-					SCOPED_NOTIFY_TABLE_SETTINGS_BLOGS,
-					$user_id,
-					$post_post_trigger_id,
-					$opposing_mute_value
-				)
-			);
-		}
-
-		$term_table = SCOPED_NOTIFY_TABLE_SETTINGS_TERMS;
-		$term_sql   = 'SELECT DISTINCT blog_id, term_id FROM %i WHERE user_id = %d AND trigger_id = %d AND mute = %d';
-		$term_args  = array( $term_table, $user_id, $post_post_trigger_id, $opposing_mute_value );
-		if ( Scope::Blog === $scope ) {
-			$term_sql   .= ' AND blog_id = %d';
-			$term_args[] = $blog_id;
-		}
-		$term_settings = $this->wpdb->get_results( $this->wpdb->prepare( $term_sql, $term_args ) );
-
-		$post_table = SCOPED_NOTIFY_TABLE_SETTINGS_POST_COMMENTS;
-		$post_sql   = 'SELECT DISTINCT blog_id, post_id FROM %i WHERE user_id = %d AND trigger_id = %d AND mute = %d';
-		$post_args  = array( $post_table, $user_id, $post_post_trigger_id, $opposing_mute_value );
-		if ( Scope::Blog === $scope ) {
-			$post_sql   .= ' AND blog_id = %d';
-			$post_args[] = $blog_id;
-		}
-		$post_settings = $this->wpdb->get_results( $this->wpdb->prepare( $post_sql, $post_args ) );
-
-		// #####################################################################
-		// Step 2: Group IDs by blog for efficient bulk fetching.
-		// #####################################################################
-
-		$posts_by_blog = array();
-		foreach ( $post_settings as $setting ) {
-			$posts_by_blog[ (int) $setting->blog_id ][] = (int) $setting->post_id;
-		}
-
-		$terms_by_blog = array();
-		foreach ( $term_settings as $setting ) {
-			$terms_by_blog[ (int) $setting->blog_id ][] = (int) $setting->term_id;
-		}
-
-		// #####################################################################
-		// Step 3: Bulk fetch details (titles, names, etc.) for each blog.
-		// #####################################################################
-
-		$post_details = array();
-		foreach ( $posts_by_blog as $b_id => $post_ids ) {
-			$post_table_name      = $this->wpdb->get_blog_prefix( $b_id ) . 'posts';
-			$post_ids_placeholder = implode( ',', array_fill( 0, count( $post_ids ), '%d' ) );
-			$post_results         = $this->wpdb->get_results(
-				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
-				$this->wpdb->prepare( "SELECT ID, post_title FROM {$post_table_name} WHERE ID IN ($post_ids_placeholder)", $post_ids )
-			);
-			foreach ( $post_results as $post ) {
-				$post_details[ $b_id ][ $post->ID ] = $post->post_title;
+			$blogs = array();
+			foreach ( $this->get_preferences( SCOPED_NOTIFY_TABLE_SETTINGS_BLOGS, 'blog_id', $user_id ) as $b_id => $prefs ) {
+				if ( $says( $prefs[ $b_id ] ) !== $notifies ) {
+					$blogs[ $b_id ] = $prefs[ $b_id ];
+				}
 			}
-		}
-
-		$term_details = array();
-		foreach ( $terms_by_blog as $b_id => $term_ids ) {
-			$term_table_name      = $this->wpdb->get_blog_prefix( $b_id ) . 'terms';
-			$term_tax_table_name  = $this->wpdb->get_blog_prefix( $b_id ) . 'term_taxonomy';
-			$term_ids_placeholder = implode( ',', array_fill( 0, count( $term_ids ), '%d' ) );
-			$term_results         = $this->wpdb->get_results(
-				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
-				$this->wpdb->prepare( "SELECT t.term_id, t.name, tt.taxonomy FROM {$term_table_name} t JOIN {$term_tax_table_name} tt ON t.term_id = tt.term_id WHERE t.term_id IN ($term_ids_placeholder)", $term_ids )
-			);
-			foreach ( $term_results as $term ) {
-				$term_details[ $b_id ][ $term->term_id ] = array(
-					'name'     => $term->name,
-					'taxonomy' => $term->taxonomy,
+			if ( $blogs ) {
+				// Primes the site cache.
+				\get_sites(
+					array(
+						'site__in' => array_keys( $blogs ),
+						'number'   => count( $blogs ),
+					)
 				);
 			}
-		}
-
-		// #####################################################################
-		// Step 4: Assemble the final response using the pre-fetched data.
-		// #####################################################################
-
-		foreach ( $blog_settings as $setting ) {
-			$b_id = (int) $setting->blog_id;
-			$pref = User_Preferences::get_blog_preference( $user_id, $b_id );
-			if ( null !== $pref ) {
-				$blog_details = get_blog_details( $b_id );
-				if ( $blog_details ) {
-					$opposing_settings[] = array(
+			foreach ( $blogs as $b_id => $pref ) {
+				$details = \get_blog_details( $b_id );
+				if ( $details ) {
+					$opposing[] = array(
 						'type'    => __( 'Blog', 'scoped-notify' ),
-						'name'    => $blog_details->blogname,
-						'link'    => get_home_url( $b_id ),
+						'name'    => $details->blogname,
+						'link'    => \get_home_url( $b_id ),
 						'setting' => $pref->get_label(),
 					);
 				}
 			}
 		}
 
-		foreach ( $term_settings as $setting ) {
-			$b_id = (int) $setting->blog_id;
-			$t_id = (int) $setting->term_id;
-			$pref = $this->get_term_preference_helper( $user_id, $b_id, $t_id );
-			if ( null !== $pref && isset( $term_details[ $b_id ][ $t_id ] ) ) {
-				$detail              = $term_details[ $b_id ][ $t_id ];
-				$opposing_settings[] = array(
-					'type'    => __( 'Term', 'scoped-notify' ),
-					'name'    => $detail['name'],
-					'link'    => get_term_link( $t_id, $detail['taxonomy'] ),
-					'setting' => $pref->get_label(),
-				);
+		$posts = $this->get_preferences( SCOPED_NOTIFY_TABLE_SETTINGS_POST_COMMENTS, 'post_id', $user_id, Scope::Blog === $scope ? $blog_id : null );
+		foreach ( $posts as $b_id => $prefs ) {
+			$prefs = array_filter( $prefs, static fn( Notification_Preference $pref ): bool => $says( $pref )[1] !== $notifies[1] );
+			if ( ! $prefs ) {
+				continue;
 			}
+			\switch_to_blog( $b_id );
+			\_prime_post_caches( array_keys( $prefs ), true, false );
+			foreach ( $prefs as $p_id => $pref ) {
+				$post = \get_post( $p_id );
+				if ( $post ) {
+					$opposing[] = array(
+						'type'    => __( 'Post', 'scoped-notify' ),
+						'name'    => $post->post_title,
+						'link'    => \get_permalink( $post ),
+						'setting' => $pref->get_label(),
+					);
+				}
+			}
+			\restore_current_blog();
 		}
 
-		foreach ( $post_settings as $setting ) {
-			$b_id = (int) $setting->blog_id;
-			$p_id = (int) $setting->post_id;
-			$pref = User_Preferences::get_post_preference( $user_id, $b_id, $p_id );
-			if ( null !== $pref && isset( $post_details[ $b_id ][ $p_id ] ) ) {
-				$opposing_settings[] = array(
-					'type'    => __( 'Post', 'scoped-notify' ),
-					'name'    => $post_details[ $b_id ][ $p_id ],
-					'link'    => get_blog_permalink( $b_id, $p_id ),
-					'setting' => $pref->get_label(),
-				);
-			}
-		}
-
-		return $opposing_settings;
+		return $opposing;
 	}
 
 	/**
-	 * Extracts mentioned user IDs from content.
-	 * Looks for @username patterns.
+	 * A user's mail preferences on one level, read in one query.
+	 *
+	 * @param string   $table     The settings table of the level.
+	 * @param string   $id_column The column naming the object: blog_id on the blog level, post_id on the post level.
+	 * @param int      $user_id   The user.
+	 * @param int|null $blog_id   Only this blog, null for all.
+	 * @return array<int, array<int, Notification_Preference>> Preference by blog ID and object ID.
+	 */
+	private function get_preferences( string $table, string $id_column, int $user_id, ?int $blog_id = null ): array {
+		$sql  = 'SELECT s.blog_id, s.%i AS object_id, t.trigger_key, s.mute
+			FROM %i s JOIN %i t ON t.trigger_id = s.trigger_id AND t.channel = %s
+			WHERE s.user_id = %d AND t.trigger_key IN (%s, %s)';
+		$args = array( $id_column, $table, SCOPED_NOTIFY_TABLE_TRIGGERS, User_Preferences::CHANNEL, $user_id, Trigger_Key::Post_Post->value, Trigger_Key::Comment_Post->value );
+		if ( null !== $blog_id ) {
+			$sql   .= ' AND s.blog_id = %d';
+			$args[] = $blog_id;
+		}
+
+		$mutes = array();
+		foreach ( $this->wpdb->get_results( $this->wpdb->prepare( $sql, $args ) ) as $row ) { // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.DirectDatabaseQuery
+			$mutes[ (int) $row->blog_id ][ (int) $row->object_id ][ $row->trigger_key ] = (int) $row->mute;
+		}
+
+		$prefs = array();
+		foreach ( $mutes as $b_id => $objects ) {
+			foreach ( $objects as $o_id => $mute ) {
+				$pref = Notification_Preference::from_mutes( $mute[ Trigger_Key::Post_Post->value ] ?? null, $mute[ Trigger_Key::Comment_Post->value ] ?? null );
+				if ( null !== $pref ) {
+					$prefs[ $b_id ][ $o_id ] = $pref;
+				}
+			}
+		}
+		return $prefs;
+	}
+
+	/**
+	 * Extracts mentioned user IDs from content: `@login` or `@nicename`.
+	 *
+	 * Dots may occur inside a name (logins like `first.last`), not at its end, so a mention can
+	 * end a sentence. An `@` right after a name character is part of an email address, not a mention.
 	 *
 	 * @param string $content The content to scan (post_content or comment_content).
 	 * @return array List of user IDs mentioned.
 	 */
 	public function get_mentioned_user_ids( string $content ): array {
 		$mentioned_ids = array();
-		// Simple regex for @username - adjust if needed for allowed characters
-		if ( \preg_match_all( '/@([a-zA-Z0-9_-]+)/', $content, $matches ) ) {
-			$logins = array_unique( $matches[1] );
-			foreach ( $logins as $login ) {
-				$user = \get_user_by( 'login', $login );
+		if ( \preg_match_all( '/(?<![\w.-])@([\w-]+(?:\.[\w-]+)*)/', $content, $matches ) ) {
+			foreach ( array_unique( $matches[1] ) as $name ) {
+				$user = \get_user_by( 'login', $name );
+				$user = $user ? $user : \get_user_by( 'slug', $name );
 				if ( $user ) {
 					$mentioned_ids[] = $user->ID;
-				} else {
-					// Maybe try by nicename as fallback?
-					$user = \get_user_by( 'slug', $login );
-					if ( $user ) {
-						$mentioned_ids[] = $user->ID;
-					}
 				}
 			}
 		}
@@ -468,58 +412,6 @@ class Notification_Resolver {
 		}
 
 		return (int) $trigger_id;
-	}
-
-	/**
-	 * Helper to reconstruct a Notification_Preference for a term, as User_Preferences lacks this.
-	 *
-	 * @param int $user_id
-	 * @param int $blog_id
-	 * @param int $term_id
-	 * @return Notification_Preference|null
-	 */
-	private function get_term_preference_helper( int $user_id, int $blog_id, int $term_id ): ?Notification_Preference {
-		$table = SCOPED_NOTIFY_TABLE_SETTINGS_TERMS;
-		$sql   = $this->wpdb->prepare(
-			'SELECT t.trigger_key, s.mute
- 			FROM %i t
- 			LEFT JOIN %i s ON s.trigger_id = t.trigger_id AND s.user_id = %d AND s.blog_id = %d AND s.term_id = %d
- 			WHERE t.channel = %s',
-			SCOPED_NOTIFY_TABLE_TRIGGERS,
-			$table,
-			$user_id,
-			$blog_id,
-			$term_id,
-			'mail'
-		);
-
-		$rows = $this->wpdb->get_results( $sql ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
-
-		if ( empty( $rows ) ) {
-			return null;
-		}
-
-		$muted = array();
-		foreach ( $rows as $row ) {
-			if ( null !== $row->trigger_key ) {
-				$muted[ $row->trigger_key ] = $row->mute;
-			}
-		}
-
-		$muted_post_post    = $muted[ Trigger_Key::Post_Post->value ] ?? null;
-		$muted_comment_post = $muted[ Trigger_Key::Comment_Post->value ] ?? null;
-
-		// If either setting is missing, we can't determine the preference.
-		if ( null === $muted_post_post || null === $muted_comment_post ) {
-			return null;
-		}
-
-		return match ( true ) {
-			'0' === $muted_post_post && '0' === $muted_comment_post => Notification_Preference::Posts_And_Comments,
-			'0' === $muted_post_post && '1' === $muted_comment_post => Notification_Preference::Posts_Only,
-			'1' === $muted_post_post && '1' === $muted_comment_post => Notification_Preference::No_Notifications,
-			default => null,
-		};
 	}
 
 	/**

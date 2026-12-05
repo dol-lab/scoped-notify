@@ -372,9 +372,8 @@ class Notification_Processor {
 		try {
 			// Note: get_object handles blog switching internally
 			$object = Notification_Item::get_related_object( $item->object_type, (int) $item->object_id, (int) $item->blog_id );
-			if ( ! $object ) {
-				// Object might have been deleted.
-				$logger->info( "Triggering object {$item->object_type}:{$item->object_id} not found. Marking users as orphaned." );
+			if ( ! $object || ! Notification_Queue::is_notifiable( $object ) ) {
+				$logger->info( "Triggering object {$item->object_type}:{$item->object_id} was deleted, unpublished or unapproved. Marking users as orphaned." );
 				return array( array(), array(), $users );
 			}
 

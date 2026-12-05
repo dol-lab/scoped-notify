@@ -504,8 +504,8 @@ class Notification_Queue {
 		}
 
 		// @todo: maybe this should be status transition? -> then we have an issue if a users goes back and forth.
-		$send_for_post_statuses = apply_filters( 'scoped_notify_send_for_post_status', array( 'publish' ) );
-		if ( ! in_array( $post->post_status, $send_for_post_statuses, true ) ) {
+		$send_for_post_statuses = self::send_for_post_statuses();
+		if ( ! self::is_notifiable( $post ) ) {
 			$configured_statuses = implode( ', ', $send_for_post_statuses );
 			$logger->debug( "Post status '{$post->post_status}' not in configured statuses ({$configured_statuses}) - no notifications sent" );
 			return;
@@ -585,6 +585,34 @@ class Notification_Queue {
 	}
 
 	/**
+	 * Whether a post or comment may notify: a post in a status `scoped_notify_send_for_post_status`
+	 * allows, an approved comment on such a post. Queueing checks it, and sending checks it again
+	 * for what was unpublished, unapproved or trashed meanwhile. Other objects always may.
+	 *
+	 * @param object $item The triggering object.
+	 * @return bool
+	 */
+	public static function is_notifiable( object $item ): bool {
+		if ( $item instanceof \WP_Comment ) {
+			$post = \get_post( (int) $item->comment_post_ID );
+			return '1' === $item->comment_approved && $post && self::is_notifiable( $post );
+		}
+		if ( $item instanceof \WP_Post ) {
+			return in_array( $item->post_status, self::send_for_post_statuses(), true );
+		}
+		return true;
+	}
+
+	/**
+	 * The post statuses that notify.
+	 *
+	 * @return string[]
+	 */
+	private static function send_for_post_statuses(): array {
+		return (array) apply_filters( 'scoped_notify_send_for_post_status', array( 'publish' ) );
+	}
+
+	/**
 	 * Returns all triggers related to posts (not post-type "post" but any post type).
 	 *
 	 * @return TriggerObject[]
@@ -603,6 +631,28 @@ class Notification_Queue {
 	}
 
 	/**
+	 * Queues a comment approved after it was held, as handle_new_comment() queues one approved
+	 * on insert. A comment queued before (approved, held and approved again, or restored from the
+	 * trash) is not queued again.
+	 *
+	 * Hooked to 'transition_comment_status', which fires on status changes, not on insert.
+	 *
+	 * @param string      $new_status The new status: 'approved', 'unapproved', 'spam', 'trash', ...
+	 * @param string      $old_status The previous status.
+	 * @param \WP_Comment $comment    The comment.
+	 */
+	public function handle_comment_approved( $new_status, $old_status, \WP_Comment $comment ): void {
+		if ( 'approved' !== $new_status || 'approved' === $old_status ) {
+			return;
+		}
+
+		$sql = "SELECT 1 FROM %i WHERE blog_id = %d AND object_id = %d AND object_type = 'comment' LIMIT 1";
+		if ( ! $this->wpdb->get_var( $this->wpdb->prepare( $sql, $this->notifications_table_name, \get_current_blog_id(), $comment->comment_ID ) ) ) { // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+			$this->handle_new_comment( (int) $comment->comment_ID, $comment );
+		}
+	}
+
+	/**
 	 * Handles the 'wp_insert_comment' action hook.
 	 * Finds the relevant trigger and queues notifications for recipients.
 	 *
@@ -614,8 +664,7 @@ class Notification_Queue {
 	public function handle_new_comment( int $comment_id, \WP_Comment $comment ) {
 		$logger = self::logger();
 
-		// Only queue for approved comments
-		if ( '1' !== $comment->comment_approved ) {
+		if ( ! self::is_notifiable( $comment ) ) {
 			return;
 		}
 

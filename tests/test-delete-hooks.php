@@ -168,6 +168,20 @@ class Test_Delete_Hooks extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Leaving a blog removes the member's queued notifications there; their settings stay.
+	 */
+	public function test_remove_user_from_blog() {
+		$member = array(
+			'user_id' => $this->user_ids[0],
+			'blog_id' => $this->blog_ids[0],
+		);
+		$this->assert_deletes(
+			fn() => remove_user_from_blog( $member['user_id'], $member['blog_id'] ),
+			array( SCOPED_NOTIFY_TABLE_QUEUE => $this->where( $member ) )
+		);
+	}
+
+	/**
 	 * Runs $delete and checks that it removes the rows matching each table's condition and
 	 * nothing else, in that table or any other.
 	 *

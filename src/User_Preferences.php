@@ -69,14 +69,15 @@ class User_Preferences {
 
 	/**
 	 * Whether the user gets mails about comments on a post, decided by Mute_Rule.
-	 * @param int $user_id
-	 * @param int $blog_id
-	 * @param int $post_id
+	 * @param int          $user_id
+	 * @param int          $blog_id
+	 * @param \WP_Post|int $post    The post, or its ID in the current blog.
 	 * @return bool
-	 * @throws Exception
+	 * @throws \Exception If no post has the ID.
 	 */
-	public static function get_post_toggle_state( int $user_id, int $blog_id, int $post_id ): bool {
-		$post = \get_post( $post_id );
+	public static function get_post_toggle_state( int $user_id, int $blog_id, \WP_Post|int $post ): bool {
+		$post_id = $post instanceof \WP_Post ? $post->ID : $post;
+		$post    = \get_post( $post );
 		if ( ! $post ) {
 			self::logger()->error(
 				'Could not find post {post_id}.',
@@ -264,24 +265,9 @@ class User_Preferences {
 			)
 		);
 
-		$muted_post_post    = $muted[ Trigger_Key::Post_Post->value ] ?? null;
-		$muted_comment_post = $muted[ Trigger_Key::Comment_Post->value ] ?? null;
+		$mute = static fn( string $key ): ?int => isset( $muted[ $key ] ) ? (int) $muted[ $key ] : null;
 
-		if ( null === $muted_post_post || null === $muted_comment_post ) {
-			return null;
-		}
-
-		// map database state to preference
-		$pref = match ( true ) {
-			! $muted_post_post && ! $muted_comment_post => Notification_Preference::Posts_And_Comments,
-			! $muted_post_post && $muted_comment_post   => Notification_Preference::Posts_Only,
-			$muted_post_post && $muted_comment_post     => Notification_Preference::No_Notifications,
-
-			// invalid database state
-			default => null
-		};
-
-		return $pref;
+		return Notification_Preference::from_mutes( $mute( Trigger_Key::Post_Post->value ), $mute( Trigger_Key::Comment_Post->value ) );
 	}
 
 	/**
@@ -304,24 +290,7 @@ class User_Preferences {
 			return false;
 		}
 
-		if ( Notification_Preference::Posts_And_Comments === $pref ) {
-			$prefs = array(
-				Trigger_Key::Post_Post->value    => 0,
-				Trigger_Key::Comment_Post->value => 0,
-			);
-		} elseif ( Notification_Preference::Posts_Only === $pref ) {
-			$prefs = array(
-				Trigger_Key::Post_Post->value    => 0,
-				Trigger_Key::Comment_Post->value => 1,
-			);
-		} elseif ( Notification_Preference::No_Notifications === $pref ) {
-			$prefs = array(
-				Trigger_Key::Post_Post->value    => 1,
-				Trigger_Key::Comment_Post->value => 1,
-			);
-		} else {
-			return false;
-		}
+		$prefs = array_combine( array( Trigger_Key::Post_Post->value, Trigger_Key::Comment_Post->value ), $pref->mutes() );
 
 		$trigger_ids = self::get_trigger_ids();
 
