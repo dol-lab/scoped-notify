@@ -23,6 +23,7 @@ class Test_Notification_Resolver extends WP_UnitTestCase {
 	 */
 	public function setUp(): void {
 		global $wpdb;
+		parent::setUp();
 		$this->resolver = $this->getMockBuilder( \Scoped_Notify\Notification_Resolver::class )
 			->setConstructorArgs( array( $wpdb ) )
 			->onlyMethods( array( 'get_trigger_id', 'get_blog_member_ids', 'get_mentioned_user_ids' ) )

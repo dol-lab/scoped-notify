@@ -24,16 +24,8 @@ class User_Preferences {
 	 * @return Notification_Preference  preference
 	 */
 	public static function get_network_preference( int $user_id ): Notification_Preference {
-		$pref = self::get(
-			Scope::Network,
-			$user_id,
-		);
-
-		if ( null === $pref ) {
-			return SCOPED_NOTIFY_DEFAULT_NOTIFICATION_STATE ? Notification_Preference::Posts_And_Comments : Notification_Preference::No_Notifications;
-		} else {
-			return $pref;
-		}
+		return self::get( Scope::Network, $user_id )
+			?? ( Mute_Rule::notifies() ? Notification_Preference::Posts_And_Comments : Notification_Preference::No_Notifications );
 	}
 
 	/**
@@ -76,8 +68,7 @@ class User_Preferences {
 	}
 
 	/**
-	 * Whether the user gets mails about comments on a post: the most specific setting wins,
-	 * post, then the post's terms (any unmute wins), then blog, then network, else the default.
+	 * Whether the user gets mails about comments on a post, decided by Mute_Rule.
 	 * @param int $user_id
 	 * @param int $blog_id
 	 * @param int $post_id
@@ -98,15 +89,18 @@ class User_Preferences {
 		$trigger_key = 'comment-' . $post->post_type;
 		$settings    = self::get_user_settings( $user_id, $blog_id );
 
-		$mute = $settings['post'][ $trigger_key ][ $post->ID ] ?? null;
-		if ( null === $mute && ! empty( $settings['term'][ $trigger_key ] ) ) {
-			$term_mutes = array_intersect_key( $settings['term'][ $trigger_key ], array_flip( self::get_post_term_ids( $post ) ) );
-			$mute       = $term_mutes ? min( $term_mutes ) : null;
+		// Most users have no term settings: skip the term lookup for them.
+		$term_mutes = $settings['term'][ $trigger_key ] ?? array();
+		if ( $term_mutes ) {
+			$term_mutes = array_values( array_intersect_key( $term_mutes, array_flip( self::get_post_term_ids( $post ) ) ) );
 		}
-		$mute ??= $settings['blog'][ $trigger_key ][0] ?? $settings['network'][ $trigger_key ][0] ?? null;
 
-		// The database stores "mute", the toggle shows "on".
-		return null === $mute ? SCOPED_NOTIFY_DEFAULT_NOTIFICATION_STATE : 0 === $mute;
+		return Mute_Rule::notifies(
+			post: $settings['post'][ $trigger_key ][ $post->ID ] ?? null,
+			terms: $term_mutes,
+			blog: $settings['blog'][ $trigger_key ][0] ?? null,
+			network: $settings['network'][ $trigger_key ][0] ?? null,
+		);
 	}
 
 	/**
@@ -187,10 +181,11 @@ class User_Preferences {
 	}
 
 	/**
+	 * The ids of a post's terms in all its taxonomies, the ones term settings refer to.
 	 * @param \WP_Post $post
 	 * @return int[]
 	 */
-	private static function get_post_term_ids( \WP_Post $post ): array {
+	public static function get_post_term_ids( \WP_Post $post ): array {
 		// get_the_terms() reads the term cache a post query primed; wp_get_post_terms() always queries.
 		$term_ids = array();
 		foreach ( \get_object_taxonomies( $post->post_type ) as $taxonomy ) {

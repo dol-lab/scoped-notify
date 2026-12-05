@@ -105,162 +105,7 @@ class Notification_Resolver {
 	 * @return array List of user IDs. Returns empty array on error (e.g., invalid post type).
 	 */
 	public function get_recipients_for_post( WP_Post $post, string $channel = 'mail' ): array {
-		$logger = self::logger();
-
-		$blog_id     = \get_current_blog_id(); // Assuming the action runs within the blog context.
-		$post_type   = $post->post_type;
-		$trigger_key = 'post-' . $post_type;
-		$trigger_id  = $this->get_trigger_id( $trigger_key, $channel );
-
-		if ( ! $trigger_id ) {
-			$logger->error(
-				"Could not resolve trigger ID for post type '{post_type}' on blog {blog_id}.",
-				array(
-					'post_type' => $post_type,
-					'blog_id'   => $blog_id,
-				)
-			);
-			return array(); // Cannot proceed without a trigger ID
-		}
-
-		$potential_recipient_ids = $this->get_blog_member_ids( $blog_id );
-		if ( empty( $potential_recipient_ids ) ) {
-			$logger->info( 'no user associated with blog with id ' . $blog_id );
-			return array(); // No users associated with this blog.
-		}
-
-		$object_taxonomies    = \get_object_taxonomies( $post_type );
-		$term_ids             = \wp_get_post_terms( $post->ID, $object_taxonomies, array( 'fields' => 'ids' ) );
-		$term_ids_placeholder = ! empty( $term_ids ) ? implode( ',', array_fill( 0, count( $term_ids ), '%d' ) ) : 'NULL';
-
-		$user_ids_placeholder = implode( ',', array_fill( 0, count( $potential_recipient_ids ), '%d' ) );
-
-		// Prepare arguments for the query
-		$query_args = array_merge(
-			array( SCOPED_NOTIFY_TABLE_SETTINGS_TERMS, $blog_id, $trigger_id ),             // for term settings
-			! empty( $term_ids ) ? $term_ids : array(), // for term settings term_id IN (...)
-			array( SCOPED_NOTIFY_TABLE_SETTINGS_BLOGS, $blog_id, $trigger_id ),             // for blog settings
-			array( SCOPED_NOTIFY_TABLE_SETTINGS_USER_PROFILES, $trigger_id ),                        // for network settings
-			$potential_recipient_ids                    // final where statement user_id IN (...)
-		);
-
-		// This query fetches all relevant settings for all potential users in one go.
-		// It uses LEFT JOINs so we always get a row per potential user, even if they have no specific settings.
-		// COALESCE is used to determine the final mute state based on specificity rules.
-		// Table names are hardcoded as per config/database-tables.php
-		$sql = "
-            SELECT
-                u.ID as user_id,
-                COALESCE(
-                    term.mute,         -- Specificity 2: Term: if any is unmute => unmute, if all are mute => mute
-                    blog.mute,         -- Specificity 3: Blog setting
-                    network.mute       -- Specificity 4: Network setting
-                    -- Specificity 5 (Default) handled in PHP
-                ) as final_mute_state
-
-            FROM
-                {$this->wpdb->users} u
-
-			-- term settings
-            LEFT JOIN ( -- Find if ANY relevant term setting is UNMUTE (0) then unmute, if all are mute (1), then mute
-                SELECT user_id, case when MIN(mute) = 0 then 0 when min(mute) = 1 then 1 else null end as mute
-                FROM %i
-                WHERE blog_id = %d
-                AND trigger_id = %d
-                " . ( ! empty( $term_ids ) ? "AND term_id IN ({$term_ids_placeholder})" : ' AND 1=0 ' ) . "
-                GROUP BY user_id
-            ) term ON term.user_id = u.ID
-
-			-- blog settings
-            LEFT JOIN %i blog ON blog.user_id = u.ID
-                AND blog.blog_id = %d
-                AND blog.trigger_id = %d
-
-			-- user settings
-            LEFT JOIN %i network ON network.user_id = u.ID
-                AND network.trigger_id = %d
-
-            WHERE
-                u.ID IN ({$user_ids_placeholder})
-        ";
-
-		// Prepare the SQL statement
-		$prepared_sql = $this->wpdb->prepare( $sql, $query_args ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
-
-		// Check if prepare failed (returned empty string or false)
-
-		if ( empty( $prepared_sql ) ) {
-			$logger->error(
-				'wpdb::prepare failed to prepare the SQL query for get_recipients_for_post.',
-				array(
-					'last_error' => $this->wpdb->last_error,
-					'sql'        => $sql, // Log the raw SQL for debugging
-					'args'       => $query_args, // Log the args passed to prepare
-					'post_id'    => $post->ID,
-					'blog_id'    => $blog_id,
-					'trigger_id' => $trigger_id,
-				)
-			);
-			return array();
-		}
-
-		$results = $this->wpdb->get_results( $prepared_sql ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
-
-		// Optional: Keep the error log for debugging during development if needed
-		// error_log( '' . __FILE__ . ' on line ' . __LINE__ . "\n" . print_r( compact( 'prepared_sql', 'sql', 'prepare_args' ), true ) );
-
-		// Check for DB errors before proceeding
-		if ( null === $results ) {
-			$logger->error(
-				'Database error occurred while fetching notification settings for post.',
-				array(
-					'query'      => $this->wpdb->last_query,
-					'error'      => $this->wpdb->last_error,
-					'post_id'    => $post->ID,
-					'blog_id'    => $blog_id,
-					'trigger_id' => $trigger_id,
-				)
-			);
-			return array(); // Return empty on DB error
-		}
-
-		$recipient_ids = array();
-		foreach ( $results as $result ) {
-			$user_id          = (int) $result->user_id;
-			$final_mute_state = $result->final_mute_state; // Can be NULL, '0', or '1'
-
-			// skip post author
-			if ( $user_id === (int) $post->post_author ) {
-				continue;
-			}
-
-			$is_muted = false; // Default based on rules (Specificity 5)
-			if ( null === $final_mute_state ) {
-				// No specific setting found at any level, use default
-				$is_muted = ! SCOPED_NOTIFY_DEFAULT_NOTIFICATION_STATE;
-			} else {
-				// Explicit setting found
-				$is_muted = (bool) $final_mute_state; // '0' -> false (unmuted), '1' -> true (muted)
-			}
-
-			if ( ! $is_muted ) {
-				$recipient_ids[] = $user_id;
-			}
-		}
-
-		$recipient_ids_filtered = apply_filters_deprecated(
-			'scoped_notify_filter_recipients',
-			array( $recipient_ids, $post ),
-			'0.4',
-			'scoped_notify_resolve_recipients',
-			'It runs before mentioned users are merged in, so it cannot keep a user out of the queue.'
-		);
-
-		// Add mentioned users - they override mute settings.
-		$mentioned_user_ids  = $this->get_mentioned_user_ids( $post->post_content );
-		$final_recipient_ids = array_unique( array_merge( $recipient_ids_filtered, $mentioned_user_ids ) );
-
-		return $final_recipient_ids;
+		return $this->get_recipients_for_object( $post, $post, $channel );
 	}
 
 	/**
@@ -275,153 +120,124 @@ class Notification_Resolver {
 	 * @return array List of user IDs. Returns empty array on error.
 	 */
 	public function get_recipients_for_comment( WP_Comment $comment, WP_Post $post, string $channel = 'mail' ): array {
-		$logger = self::logger();
+		return $this->get_recipients_for_object( $comment, $post, $channel );
+	}
 
-		$blog_id = \get_current_blog_id(); // Assuming the action runs within the blog context.
-
-		$logger->debug( 'Fetching recipients for blog ' . $blog_id . ' and post ' . $comment->comment_post_ID );
-
-		$post_type = $post->post_type;
-		// Comment trigger key includes the PARENT post type
-		$trigger_key = 'comment-' . $post_type;
+	/**
+	 * The blog members whom Mute_Rule notifies about a post or comment, except its author,
+	 * plus the users it mentions.
+	 *
+	 * @param WP_Post|WP_Comment $item    The post published or the comment written.
+	 * @param WP_Post            $post    The post, or the comment's post.
+	 * @param string             $channel The notification channel.
+	 * @return array List of user IDs. Returns empty array on error.
+	 */
+	private function get_recipients_for_object( WP_Post|WP_Comment $item, WP_Post $post, string $channel ): array {
+		$logger     = self::logger();
+		$is_comment = $item instanceof WP_Comment;
+		$blog_id    = \get_current_blog_id(); // The triggering action runs in the post's blog.
+		// A comment's trigger key names the type of its post.
+		$trigger_key = ( $is_comment ? 'comment-' : 'post-' ) . $post->post_type;
 		$trigger_id  = $this->get_trigger_id( $trigger_key, $channel );
 
 		if ( ! $trigger_id ) {
 			$logger->error(
-				"Could not resolve trigger ID for comment on post type '{post_type}' (Post ID {post_id}) on blog {blog_id}.",
+				"Could not resolve trigger ID for '{trigger_key}' (post {post_id}) on blog {blog_id}.",
 				array(
-					'post_type' => $post_type,
-					'post_id'   => $post->ID,
-					'blog_id'   => $blog_id,
+					'trigger_key' => $trigger_key,
+					'post_id'     => $post->ID,
+					'blog_id'     => $blog_id,
 				)
 			);
-			return array(); // Cannot proceed without a trigger ID
+			return array();
 		}
 
-		$potential_recipient_ids = $this->get_blog_member_ids( $blog_id );
-		if ( empty( $potential_recipient_ids ) ) {
-			$logger->error( 'No user associated with blog with id ' . $blog_id );
-			return array(); // No users associated with this blog.
+		$member_ids = $this->get_blog_member_ids( $blog_id );
+		if ( empty( $member_ids ) ) {
+			$logger->info( 'No user associated with blog {blog_id}.', array( 'blog_id' => $blog_id ) );
+			return array();
 		}
 
-		$term_ids             = \wp_get_post_terms( $post->ID, \get_object_taxonomies( $post_type ), array( 'fields' => 'ids' ) );
-		$term_ids_placeholder = ! empty( $term_ids ) ? implode( ',', array_fill( 0, count( $term_ids ), '%d' ) ) : 'NULL';
+		// No post or term has ID 0: post notifications look up the post level for post 0, which
+		// matches no row, and term 0 keeps the list valid for a post without terms.
+		$term_ids = array( 0, ...User_Preferences::get_post_term_ids( $post ) );
 
-		$user_ids_placeholder = implode( ',', array_fill( 0, count( $potential_recipient_ids ), '%d' ) );
+		// One row per member with their setting on each level; Mute_Rule weighs them below.
+		// Without the index hint MariaDB joins the post level through the user_id index, which
+		// made the query ~6 times slower on a blog with 3000 members.
+		$sql = '
+			SELECT u.ID AS user_id, post.mute AS post_mute, term.mutes AS term_mutes, blog.mute AS blog_mute, network.mute AS network_mute
+			FROM %i u
+			LEFT JOIN %i post FORCE INDEX (PRIMARY) ON post.user_id = u.ID AND post.blog_id = %d AND post.post_id = %d AND post.trigger_id = %d
+			LEFT JOIN (
+				SELECT user_id, GROUP_CONCAT( DISTINCT mute ) AS mutes
+				FROM %i
+				WHERE blog_id = %d AND trigger_id = %d AND term_id IN (' . implode( ',', array_fill( 0, count( $term_ids ), '%d' ) ) . ')
+				GROUP BY user_id
+			) term ON term.user_id = u.ID
+			LEFT JOIN %i blog ON blog.user_id = u.ID AND blog.blog_id = %d AND blog.trigger_id = %d
+			LEFT JOIN %i network ON network.user_id = u.ID AND network.trigger_id = %d
+			WHERE u.ID IN (' . implode( ',', array_fill( 0, count( $member_ids ), '%d' ) ) . ')';
 
-		// Prepare arguments for the query
-		$query_args = array_merge(
-			array( SCOPED_NOTIFY_TABLE_SETTINGS_POST_COMMENTS, $blog_id, $post->ID, $trigger_id ),  // for post settings
-			array( SCOPED_NOTIFY_TABLE_SETTINGS_TERMS, $blog_id, $trigger_id ), // for term settings
-			! empty( $term_ids ) ? $term_ids : array(),                                 // for term settings term_id IN (...)
-			array( SCOPED_NOTIFY_TABLE_SETTINGS_BLOGS, $blog_id, $trigger_id ),  // for blog settings
-			array( SCOPED_NOTIFY_TABLE_SETTINGS_USER_PROFILES, $trigger_id ),    // for network settings
-			$potential_recipient_ids                    // final where statement user_id IN (...)
+		$args = array(
+			$this->wpdb->users,
+			SCOPED_NOTIFY_TABLE_SETTINGS_POST_COMMENTS,
+			$blog_id,
+			$is_comment ? $post->ID : 0,
+			$trigger_id,
+			SCOPED_NOTIFY_TABLE_SETTINGS_TERMS,
+			$blog_id,
+			$trigger_id,
+			...$term_ids,
+			SCOPED_NOTIFY_TABLE_SETTINGS_BLOGS,
+			$blog_id,
+			$trigger_id,
+			SCOPED_NOTIFY_TABLE_SETTINGS_USER_PROFILES,
+			$trigger_id,
+			...$member_ids,
 		);
 
-		// Query logic similar to posts, but includes the post-specific setting as highest priority.
-		// Table names are hardcoded as per config/database-tables.php
-		$sql = "
-            SELECT
-                u.ID as user_id,
-                COALESCE(
-                    post_comment.mute, -- Specificity 1: Post setting for comments
-                    term.mute,         -- Specificity 2: Term: if any is unmute => unmute, if all are mute => mute
-                    blog.mute,         -- Specificity 3: Blog setting
-                    network.mute       -- Specificity 4: Network setting
-                    -- Specificity 5 (Default) handled in PHP
-                ) as final_mute_state
-            FROM
-                {$this->wpdb->users} u
+		$rows = $this->wpdb->get_results( $this->wpdb->prepare( $sql, $args ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.DirectDatabaseQuery
 
-			-- post settings
-            LEFT JOIN %i post_comment ON post_comment.user_id = u.ID
-                AND post_comment.blog_id = %d
-                AND post_comment.post_id = %d
-                AND post_comment.trigger_id = %d
-
-			-- term settings
-            LEFT JOIN ( -- Find if ANY relevant term setting is UNMUTE (0) then unmute, if all are mute (1), then mute
-                SELECT user_id, case when MIN(mute) = 0 then 0 when min(mute) = 1 then 1 else null end as mute
-                FROM %i
-                WHERE blog_id = %d
-                AND trigger_id = %d
-                " . ( ! empty( $term_ids ) ? "AND term_id IN ({$term_ids_placeholder})" : 'AND 1=0' ) . "
-                GROUP BY user_id
-            ) term ON term.user_id = u.ID
-
-			-- blog settings
-            LEFT JOIN %i blog ON blog.user_id = u.ID
-                AND blog.blog_id = %d
-                AND blog.trigger_id = %d
-
-			-- user settings
-            LEFT JOIN %i network ON network.user_id = u.ID
-                AND network.trigger_id = %d
-
-            WHERE
-                u.ID IN ({$user_ids_placeholder})
-        ";
-
-		$prepared_sql = $this->wpdb->prepare( $sql, $query_args ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
-		$results      = $this->wpdb->get_results( $prepared_sql ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
-
-		// Check for DB errors before proceeding
-		if ( null === $results ) {
+		if ( null === $rows || '' !== $this->wpdb->last_error ) {
 			$logger->error(
-				'Database error occurred while fetching notification settings for comment.',
+				'Could not read the notification settings for {trigger_key} (post {post_id}) on blog {blog_id}: {error}',
 				array(
-					'query'      => $this->wpdb->last_query,
-					'error'      => $this->wpdb->last_error,
-					'comment_id' => $comment->comment_ID,
-					'post_id'    => $post->ID,
-					'blog_id'    => $blog_id,
-					'trigger_id' => $trigger_id,
+					'trigger_key' => $trigger_key,
+					'post_id'     => $post->ID,
+					'blog_id'     => $blog_id,
+					'error'       => $this->wpdb->last_error,
 				)
 			);
-			return array(); // Return empty on DB error
+			return array();
 		}
 
+		$author_id     = (int) ( $is_comment ? $item->user_id : $post->post_author );
+		$mute          = static fn( ?string $value ): ?int => null === $value ? null : (int) $value;
 		$recipient_ids = array();
-		foreach ( $results as $result ) {
-			$user_id          = (int) $result->user_id;
-			$final_mute_state = $result->final_mute_state; // Can be NULL, '0', or '1'
-
-			// skip comment author
-			if ( $user_id === (int) $comment->user_id ) {
-				continue;
-			}
-
-			$is_muted = false; // Default based on rules (Specificity 5)
-			if ( null === $final_mute_state ) {
-				// No specific setting found at any level, use default
-				$is_muted = ! SCOPED_NOTIFY_DEFAULT_NOTIFICATION_STATE;
-			} else {
-				// Explicit setting found
-				$is_muted = (bool) $final_mute_state; // '0' -> false (unmuted), '1' -> true (muted)
-			}
-
-			if ( ! $is_muted ) {
-				$recipient_ids[] = $user_id;
+		foreach ( $rows as $row ) {
+			$notifies = Mute_Rule::notifies(
+				post: $mute( $row->post_mute ),
+				terms: null === $row->term_mutes ? array() : array_map( 'intval', explode( ',', $row->term_mutes ) ),
+				blog: $mute( $row->blog_mute ),
+				network: $mute( $row->network_mute ),
+			);
+			if ( $notifies && (int) $row->user_id !== $author_id ) {
+				$recipient_ids[] = (int) $row->user_id;
 			}
 		}
 
-		$recipient_ids_filtered = apply_filters_deprecated(
+		$recipient_ids = apply_filters_deprecated(
 			'scoped_notify_filter_recipients',
-			array( $recipient_ids, $comment ),
+			array( $recipient_ids, $item ),
 			'0.4',
 			'scoped_notify_resolve_recipients',
 			'It runs before mentioned users are merged in, so it cannot keep a user out of the queue.'
 		);
 
-		// Add mentioned users - they override mute settings.
-		$mentioned_user_ids  = $this->get_mentioned_user_ids( $comment->comment_content );
-		$final_recipient_ids = array_unique( array_merge( $recipient_ids_filtered, $mentioned_user_ids ) );
-
-		// TODO: Add logic for conversation participants? (e.g., author of parent post, other commenters)
-		// This might require separate checks or adding reasons to the queue.
-
-		return $final_recipient_ids;
+		// Mentioned users are notified whatever their settings.
+		$content = $is_comment ? $item->comment_content : $item->post_content;
+		return array_unique( array_merge( $recipient_ids, $this->get_mentioned_user_ids( $content ) ) );
 	}
 
 	/**
@@ -439,29 +255,16 @@ class Notification_Resolver {
 
 		$opposing_settings = array();
 
-		// Determine the preference for the current scope to find opposing settings in child scopes.
-		$parent_preference = match ( $scope ) {
-			Scope::Network => User_Preferences::get_network_preference( $user_id ),
-			Scope::Blog    => User_Preferences::get_blog_preference( $user_id, $blog_id ),
-			default        => null,
-		};
+		// Whether posts notify at the scope just set (inheriting if it has no setting); settings
+		// below it that say the opposite are the conflicts. The 'post-post' trigger stands for
+		// a preference: No_Notifications mutes it, the others do not.
+		$post_mute = static fn( ?Notification_Preference $pref ): ?int => null === $pref ? null : (int) ( Notification_Preference::No_Notifications === $pref );
+		$notifies  = Mute_Rule::notifies(
+			blog: Scope::Blog === $scope ? $post_mute( User_Preferences::get_blog_preference( $user_id, $blog_id ) ) : null,
+			network: $post_mute( User_Preferences::get_network_preference( $user_id ) ),
+		);
 
-		// If the preference for the current scope is not set, it inherits from the parent.
-		// We need to resolve this to find the actual parent preference.
-		if ( null === $parent_preference ) {
-			if ( Scope::Blog === $scope ) {
-				// A blog's parent is the network.
-				$parent_preference = User_Preferences::get_network_preference( $user_id );
-			} else {
-				// Network scope is top-level; if null, it uses the hardcoded default.
-				$parent_preference = SCOPED_NOTIFY_DEFAULT_NOTIFICATION_STATE ? Notification_Preference::Posts_And_Comments : Notification_Preference::No_Notifications;
-			}
-		}
-
-		// A preference of No_Notifications means notifications are off. Anything else means they are on (for at least posts).
-		// We use the 'post-post' trigger's mute state as the indicator.
-		$parent_post_post_mute_state = ( $parent_preference === Notification_Preference::No_Notifications ) ? 1 : 0;
-		$opposing_mute_value         = 1 - $parent_post_post_mute_state;
+		$opposing_mute_value = (int) $notifies;
 
 		// Get the trigger_id for the 'post-post' trigger, which we'll use to find opposing settings.
 		$post_post_trigger_id = $this->wpdb->get_var( $this->wpdb->prepare( 'SELECT trigger_id FROM %i WHERE trigger_key = %s AND channel = %s', SCOPED_NOTIFY_TABLE_TRIGGERS, Trigger_Key::Post_Post->value, 'mail' ) );

@@ -131,6 +131,7 @@ Every link to a post or comment in a notification goes through `Notification_Pro
 
 ## Notes
 
+- **One rule decides who is notified.** `Mute_Rule::notifies()` holds the precedence: post, then the post's terms (any unmute wins), then blog, then network, else `SCOPED_NOTIFY_DEFAULT_NOTIFICATION_STATE`. The recipient query (`Notification_Resolver`), the post switch (`User_Preferences::get_post_toggle_state()`) and the conflict lookup (`get_opposing_more_specific()`) only fetch each level's `mute` and pass it in, so no `COALESCE` or `MIN` in SQL; both read a post's terms through `User_Preferences::get_post_term_ids()`. `tests/test-rule-parity.php` checks that the mails follow the switch.
 - **The post switch reads settings once per request.** `User_Preferences::get_post_toggle_state()` runs for every post card, so it loads the user's `mail` settings in a blog in one query (`get_user_settings()`) and resolves each post in PHP. `set()` and `remove()` reset that memo; other writes to the settings tables (the delete hooks, direct inserts) do not, and a later read in the same request sees the old state.
 - **Tests and the triggers table:** several tests `DELETE FROM` the triggers table, and a later `TRUNCATE` (an implicit commit) makes that stick for the rest of the run. A test that needs the default triggers inserts them in `setUp()` (`tests/test-user-preferences.php`).
 
@@ -142,7 +143,7 @@ Every link to a post or comment in a notification goes through `Notification_Pro
 - ✅ Checking for a comment-notification requires checking all "parents": ``_posts``, ``_blogs``, ``_terms``, ``_profiles``, checking a post-notification only requires ``_blogs``, ``_terms``, ``_profiles``.
 - ✅ Data Retention: Information in ``_settings_post_comments`` and ``_settings_terms`` is not deleted, if ``_settings_blogs`` is toggled (for the blog & user)
 - 👷 ``_settings_post_comments`` only allows comment-types.
-- ❓ There can be contradicting rules for the same post in ``_settings_terms``. Imagine a post with terms ``group-1`` and ``group-2``. If i muted ``group-1`` i will not get a notification. If i also un-muted ``group-2`` I will get a notification. **Unmute wins**.
+- ✅ There can be contradicting rules for the same post in ``_settings_terms``. Imagine a post with terms ``group-1`` and ``group-2``. If i muted ``group-1`` i will not get a notification. If i also un-muted ``group-2`` I will get a notification. **Unmute wins**.
 - ✅ We only handle ``_triggers.channel = 'mail'`` for now.
 - ✅ ``eventype_type_key`` consists of multiple parts. 
 	- $object_name: like post or comment (we )
@@ -155,7 +156,7 @@ Every link to a post or comment in a notification goes through `Notification_Pro
 	- mention-delivery is immediate by default
 
 ### The Plugin
-- 👷 Removes appropriate entries, if a user (👷), blog (👷), post (✅) or term (👷) is deleted.
+- ✅ Removes appropriate entries, if a user, blog, post or term is deleted. Trashing a post only drops its queued notifications: its settings stay, so restoring it keeps them.
 - Shows the current state with a toggle at the different levels
   - Blog: Toggle email-notifications for upcoming posts / comment in this blog
   - Post: Toggle email-notifications upcoming comments on this post. (check the queries and decide if we load this only if a user asks for it in a submenu)

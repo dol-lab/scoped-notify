@@ -41,7 +41,9 @@ tests_add_filter( 'muplugins_loaded', '_manually_load_plugin' );
  * This is more reliable in the test environment than using activate_plugin().
  */
 function _install_and_activate_plugin() {
-	// Ensure a clean state for each test run by calling the uninstall function.
+	// Ensure a clean state for each test run by calling the uninstall function. It keeps the
+	// tables outside development unless told not to, and WordPress's ids restart each run.
+	update_site_option( 'scoped_notify_preserve_data', false );
 	\Scoped_Notify\uninstall_plugin();
 
 	// Now, directly call your plugin's activation function to set up tables.
