@@ -312,4 +312,24 @@ class Scoped_Notify_Notification_Processor_Test extends WP_UnitTestCase {
 		remove_action( 'scoped_notify_log', $keep, 10 );
 		$this->assertSame( array( array( 'error', 'Boom {"error":"x"}', 'scoped-notify' ) ), $lines );
 	}
+
+	public function test_mail_failure_logs_diagnostics_without_the_body() {
+		$data  = array(
+			'subject' => 'Notification',
+			'message' => '<html>Full email body</html>',
+		);
+		$error = new WP_Error( 'wp_mail_failed', 'Mail failed', $data );
+		$line  = '';
+		$keep  = function ( $level, $message ) use ( &$line ) {
+			$line = $message;
+		};
+		add_action( 'scoped_notify_log', $keep, 10, 2 );
+		do_action( 'wp_mail_failed', $error );
+		remove_action( 'scoped_notify_log', $keep );
+
+		$this->assertStringContainsString( 'Mail failed', $line );
+		$this->assertStringContainsString( 'Notification', $line );
+		$this->assertStringNotContainsString( 'Full email body', $line );
+		$this->assertSame( $data, $error->get_error_data() );
+	}
 }

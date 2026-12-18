@@ -160,13 +160,18 @@ function init() {
  * @param \WP_Error $error Mail error instance.
  */
 function log_mail_failure( \WP_Error $error ) {
+	$data = $error->get_error_data();
+	if ( is_array( $data ) ) {
+		unset( $data['message'] );
+	}
+
 	$logger = Logger::create();
 	$logger->error(
 		'wp_mail_failed',
 		array(
 			'codes'    => $error->get_error_codes(),
 			'messages' => $error->get_error_messages(),
-			'data'     => $error->get_error_data(),
+			'data'     => $data,
 		)
 	);
 }
