@@ -202,10 +202,10 @@ class User_Preferences {
 	 * get get preferences for a given scope
 	 * @param Scope $scope
 	 * @param int $user_id
-	 * @param int $constraints  constraints effectively are database field / expected value pairs which entries are to be returned
+	 * @param array|null $constraints  constraints effectively are database field / expected value pairs which entries are to be returned
 	 * @return Notification_Preference|null  preference or null if none is set
 	 */
-	private static function get( Scope $scope, int $user_id, array $constraints = null ): Notification_Preference|null {
+	private static function get( Scope $scope, int $user_id, ?array $constraints = null ): Notification_Preference|null {
 		global $wpdb;
 
 		$logger = self::logger();
