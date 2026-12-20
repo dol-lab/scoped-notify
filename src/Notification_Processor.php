@@ -259,7 +259,8 @@ class Notification_Processor {
 					}
 
 					if ( count( $users_failed ) > 0 ) {
-						$logger->error( 'sending of notifications failed for some users', array( 'users_failed' => $users_failed ) );
+						// The channel logged the reason (the mail channel once per failed mail); this only sums up.
+						$logger->warning( sprintf( 'Notification failed for %d of %d recipients: %s', count( $users_failed ), count( $users ), $item->format() ) );
 					}
 				}
 			} finally {
@@ -456,28 +457,23 @@ class Notification_Processor {
 				$sent = false;
 			}
 
-			if ( ! $sent ) {
-				$user_emails = array_map( fn( $user ) => $user->user_email, $user_chunk );
+			$error = $sent ? null : $this->send_mail_notification( array_map( fn( $user ) => $user->user_email, $user_chunk ), $trigger_obj, $item );
 
-				try {
-					$sent = $this->send_mail_notification( $user_emails, $trigger_obj, $item );
-				} catch ( \Throwable $e ) {
-					$logger->error(
-						'send_mail_notification threw an exception.',
-						array(
-							'exception' => $e,
-							'user_ids'  => array_map( fn( $user ) => (int) $user->ID, $user_chunk ),
-							'item'      => $item->format(),
-						)
-					);
-					$sent = false;
-				}
-			}
-
-			if ( $sent ) {
+			if ( null === $error ) {
 				$users_succeeded = array_merge( $users_succeeded, $user_chunk );
 			} else {
 				$users_failed = array_merge( $users_failed, $user_chunk );
+				// One line per chunk, without addresses: the failed rows in the queue name the users.
+				$logger->error(
+					sprintf(
+						'Mail %d of %d failed for %s, %d recipients marked failed: %s',
+						$chunk_index + 1,
+						count( $user_chunks ),
+						$item->format(),
+						count( $user_chunk ),
+						$error->get_error_message()
+					)
+				);
 			}
 
 			$has_more_chunks = ( $chunk_index + 1 ) < count( $user_chunks );
@@ -892,9 +888,9 @@ class Notification_Processor {
 	 * @param array                $user_emails     Array of user email addresses.
 	 * @param \WP_Post|\WP_Comment $post_or_comment_obj The triggering object.
 	 * @param Notification_Item    $n_item            The notification item.
-	 * @return bool True on success, false on failure.
+	 * @return \WP_Error|null Why the mail was not sent, null once it was.
 	 */
-	private function send_mail_notification( array $user_emails, $post_or_comment_obj, Notification_Item $n_item ): bool {
+	private function send_mail_notification( array $user_emails, $post_or_comment_obj, Notification_Item $n_item ): ?\WP_Error {
 		$logger = self::logger();
 
 		$logger->info(
@@ -915,7 +911,12 @@ class Notification_Processor {
 			}
 		}
 
-		$sent = false;
+		$sent  = false;
+		$error = null;
+		// wp_mail() returns only a bool; its reason comes through this action.
+		$keep_error = static function ( \WP_Error $wp_error ) use ( &$error ) {
+			$error = $wp_error;
+		};
 		try {
 			/**
 			 * Filter to customize the email body for post notifications. Allows overriding the default formatting.
@@ -1005,32 +1006,26 @@ class Notification_Processor {
 			};
 
 			add_action( 'phpmailer_init', $threading_hook );
+			add_action( 'wp_mail_failed', $keep_error );
 
 			$sent = \wp_mail( $this->get_to_email(), $subject, $body, $headers );
-
-			remove_action( 'phpmailer_init', $threading_hook );
-		} catch ( \Exception $e ) {
-			$logger->error(
-				'Exception during wp_mail: ' . $e->getMessage(),
-				array(
-					'exception' => $e,
-				)
-			);
+		} catch ( \Throwable $e ) {
+			$error = new \WP_Error( 'scoped_notify_mail_exception', $e->getMessage() );
 		} finally {
+			if ( isset( $threading_hook ) ) {
+				remove_action( 'phpmailer_init', $threading_hook );
+			}
+			remove_action( 'wp_mail_failed', $keep_error );
 			// Restore blog context if switched
 			if ( $switched_blog ) {
 				\restore_current_blog();
 			}
 		}
 
-		if ( ! $sent ) {
-			/*
-			We get this with more detail from wp_mail_failed
-			$logger->error('wp_mail failed',array());
-			*/
-			return false;
+		if ( $sent ) {
+			return null;
 		}
-		return true;
+		return $error ?? new \WP_Error( 'wp_mail_failed', 'wp_mail() returned false without a reason' );
 	}
 
 	/**

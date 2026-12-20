@@ -91,7 +91,6 @@ add_action( 'sn_after_handle_new_comment', __NAMESPACE__ . '\process_notificatio
 
 // register rest endpoint
 add_action( 'rest_api_init', Rest_Api::register_routes( ... ) );
-add_action( 'wp_mail_failed', __NAMESPACE__ . '\log_mail_failure', 10, 1 );
 
 register_meta(
 	'post',
@@ -152,28 +151,6 @@ function init() {
 	// Standalone UI: surface the network default and current-blog preference on the WP profile screen.
 	add_action( 'show_user_profile', array( Notification_Ui::class, 'render_profile_settings' ) );
 	add_action( 'edit_user_profile', array( Notification_Ui::class, 'render_profile_settings' ) );
-}
-
-/**
- * Log wp_mail failures into scoped-notify logger (db + error_log).
- *
- * @param \WP_Error $error Mail error instance.
- */
-function log_mail_failure( \WP_Error $error ) {
-	$data = $error->get_error_data();
-	if ( is_array( $data ) ) {
-		unset( $data['message'] );
-	}
-
-	$logger = Logger::create();
-	$logger->error(
-		'wp_mail_failed',
-		array(
-			'codes'    => $error->get_error_codes(),
-			'messages' => $error->get_error_messages(),
-			'data'     => $data,
-		)
-	);
 }
 
 function enqueue_scripts() {

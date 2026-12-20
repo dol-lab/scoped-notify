@@ -313,23 +313,51 @@ class Scoped_Notify_Notification_Processor_Test extends WP_UnitTestCase {
 		$this->assertSame( array( array( 'error', 'Boom {"error":"x"}', 'scoped-notify' ) ), $lines );
 	}
 
-	public function test_mail_failure_logs_diagnostics_without_the_body() {
-		$data  = array(
-			'subject' => 'Notification',
-			'message' => '<html>Full email body</html>',
-		);
-		$error = new WP_Error( 'wp_mail_failed', 'Mail failed', $data );
-		$line  = '';
-		$keep  = function ( $level, $message ) use ( &$line ) {
-			$line = $message;
-		};
-		add_action( 'scoped_notify_log', $keep, 10, 2 );
-		do_action( 'wp_mail_failed', $error );
-		remove_action( 'scoped_notify_log', $keep );
+	/**
+	 * A failed chunk is logged once, with the item and wp_mail()'s reason, without addresses.
+	 */
+	public function test_failed_chunk_logs_item_and_reason() {
+		global $wpdb;
 
-		$this->assertStringContainsString( 'Mail failed', $line );
-		$this->assertStringContainsString( 'Notification', $line );
-		$this->assertStringNotContainsString( 'Full email body', $line );
-		$this->assertSame( $data, $error->get_error_data() );
+		$user_id = $this->factory()->user->create( array( 'user_email' => 'dead@example.org' ) );
+		$post_id = $this->factory()->post->create( array( 'post_author' => $this->factory()->user->create() ) );
+		$wpdb->query( 'TRUNCATE TABLE ' . SCOPED_NOTIFY_TABLE_QUEUE ); // phpcs:ignore WordPress.DB
+		$wpdb->insert( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
+			SCOPED_NOTIFY_TABLE_QUEUE,
+			array(
+				'blog_id'       => get_current_blog_id(),
+				'user_id'       => $user_id,
+				'object_id'     => $post_id,
+				'object_type'   => 'post',
+				'trigger_id'    => 1,
+				'status'        => 'pending',
+				'created_at'    => current_time( 'mysql' ),
+				'reason'        => 'new_post',
+				'schedule_type' => 'immediate',
+			)
+		);
+
+		// PHPMailer throws on a mail without recipients, which wp_mail() reports through wp_mail_failed.
+		$fail   = static fn( $phpmailer ) => $phpmailer->clearAllRecipients();
+		$reason = '';
+		$note   = function ( $error ) use ( &$reason ) {
+			$reason = $error->get_error_message();
+		};
+		$lines  = array();
+		$keep   = function ( $level, $message ) use ( &$lines ) {
+			$lines[ $message ] = $level;
+		};
+		add_action( 'phpmailer_init', $fail );
+		add_action( 'wp_mail_failed', $note );
+		add_action( 'scoped_notify_log', $keep, 10, 2 );
+		$this->processor->process_queue( 10 );
+		remove_action( 'scoped_notify_log', $keep );
+		remove_action( 'wp_mail_failed', $note );
+		remove_action( 'phpmailer_init', $fail );
+
+		$this->assertEquals( 'failed', $wpdb->get_var( 'SELECT status FROM ' . SCOPED_NOTIFY_TABLE_QUEUE ) ); // phpcs:ignore WordPress.DB
+		$errors = array_keys( $lines, 'error', true );
+		$this->assertNotSame( '', $reason );
+		$this->assertSame( array( "Mail 1 of 1 failed for blog_id 1, object_id {$post_id}, object_type post, trigger_id 1, 1 recipients marked failed: {$reason}" ), $errors );
 	}
 }
